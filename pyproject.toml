@@ -1,0 +1,19 @@
+[project]
+name = "nxdify-seedream5-piapi"
+version = "1.0.0"
+description = "ComfyUI node for image generation with Seedream 5 Pro via PiAPI."
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+dependencies = [
+    "aiohttp>=3.9.0",
+    "Pillow>=10.0.0",
+    "numpy>=1.24.0",
+]
+
+[project.urls]
+Repository = "https://github.com/Hearmeman24/ComfyUI-Nxdify-Nodes"
+
+[tool.comfy]
+PublisherId = "hearmeman24"
+DisplayName = "Seedream 5 Pro - Nxdify by HearmemanAI"
+Repository = "https://github.com/Hearmeman24/ComfyUI-Nxdify-Nodes"
