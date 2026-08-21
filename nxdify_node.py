@@ -28,6 +28,27 @@ def _err(msg):
 
 
 PIAPI_BASE = "https://api.piapi.ai"
+
+# PiAPI fetches reference images by URL, so every ref has to sit at a public host
+# first. tmpfiles is tried first because its files expire on their own (~1h);
+# catbox is the fallback for machines that cannot reach tmpfiles at all, and it
+# keeps what you upload, so it is only used when tmpfiles is unreachable.
+REF_HOST_ORDER = ("tmpfiles", "catbox")
+
+# catbox's edge drops any request whose User-Agent identifies itself as Python
+# (verified 2026-08-21: "python-requests/..." and "Python/3.12 aiohttp/..." get the
+# HTTP/2 stream killed, while curl/Go/okhttp/browser UAs all get 200), so the node
+# has to introduce itself as something else.
+REF_HOST_USER_AGENT = "Mozilla/5.0 (compatible; ComfyUI-Nxdify-Nodes)"
+
+
+def host_unreachable(e: Exception) -> bool:
+    """True when the TCP/TLS connection itself failed — refused, reset, timed out.
+
+    That means the host is blocked or down *for this machine*, so sitting through
+    the backoff and asking it twice more only burns a minute. Skip to the next host.
+    """
+    return isinstance(e, (aiohttp.ClientConnectionError, OSError, asyncio.TimeoutError))
 # PiAPI's Seedream 5 Pro task_type.
 TASK_TYPE = "seedream-5-pro-less-restriction"
 
@@ -182,43 +203,83 @@ class NxdifyNode:
         img.save(buf, format="JPEG", quality=95, optimize=True)
         return buf.getvalue()
 
+    async def _upload_tmpfiles(self, data: bytes, session: aiohttp.ClientSession) -> str:
+        """Host on tmpfiles.org and return the raw-bytes URL."""
+        # tmpfiles' upload API only returns a *viewer* URL (tmpfiles.org/<id>/<file>)
+        # that serves HTML — ByteDance rejects that as "FormatUnsupported". The real
+        # raw-bytes link is a signed /dl/<token>/<id>/<file> URL that only appears
+        # inside the viewer page's HTML, so we fetch the page and extract it.
+        fd = aiohttp.FormData()
+        fd.add_field("file", data, filename="image.jpg", content_type="image/jpeg")
+        async with session.post("https://tmpfiles.org/api/v1/upload", data=fd) as resp:
+            status = resp.status
+            body = await resp.json(content_type=None)
+        view_url = (body.get("data") or {}).get("url") if isinstance(body, dict) else None
+        if status != 200 or not view_url:
+            raise ValueError(f"tmpfiles upload failed ({status}): {str(body)[:120]}")
+
+        async with session.get(view_url) as page:
+            html = await page.text()
+        m = re.search(r"https?://tmpfiles\.org/dl/[^\"'<> ]+", html)
+        if not m:
+            raise ValueError(f"tmpfiles: no /dl/ link found on {view_url}")
+        return m.group(0)
+
+    async def _upload_catbox(self, data: bytes, session: aiohttp.ClientSession) -> str:
+        """Host on catbox.moe and return the raw-bytes URL."""
+        # catbox answers with the file URL as plain text and serves the bytes under
+        # the right content-type, so unlike tmpfiles there is no viewer page to scrape.
+        fd = aiohttp.FormData()
+        fd.add_field("reqtype", "fileupload")
+        fd.add_field("fileToUpload", data, filename="image.jpg", content_type="image/jpeg")
+        headers = {"User-Agent": REF_HOST_USER_AGENT}
+        async with session.post("https://catbox.moe/user/api.php", data=fd, headers=headers) as resp:
+            status = resp.status
+            text = (await resp.text()).strip()
+        if status != 200 or not text.startswith("http"):
+            raise ValueError(f"catbox upload failed ({status}): {text[:120]}")
+        return text
+
     async def upload_ref_with_retry(self, image_bytes: bytes, session: aiohttp.ClientSession, idx: int = 0, max_attempts: int = 3) -> str:
-        """Host a reference image on tmpfiles (public raw-bytes URL PiAPI can fetch), with retry."""
-        # PiAPI fetches references by URL, so refs must live at a public host serving RAW
-        # bytes. tmpfiles needs no key, but its upload API only returns a *viewer* URL
-        # (tmpfiles.org/<id>/<file>) that serves HTML — ByteDance rejects that as
-        # "FormatUnsupported". The real raw-bytes link is a signed /dl/<token>/<id>/<file>
-        # URL that only appears inside the viewer page's HTML, so we fetch the page and
-        # extract it. tmpfiles is flaky, so we retry.
+        """Host one reference image at a public URL, walking REF_HOST_ORDER until one takes it.
+
+        Within a host, a flaky answer (5xx, malformed body) is retried with backoff.
+        A refused connection is not — that host is unreachable from here, so we move on.
+        """
         compressed = self.compress_image_bytes_max(image_bytes, self.MAX_IMAGE_SIZE)
-        _log(f"ref #{idx}: hosting {len(compressed)} bytes on tmpfiles (compressed from {len(image_bytes)})")
+        _log(f"ref #{idx}: hosting {len(compressed)} bytes (compressed from {len(image_bytes)})")
 
-        for attempt in range(max_attempts):
-            try:
-                fd = aiohttp.FormData()
-                fd.add_field("file", compressed, filename="image.jpg", content_type="image/jpeg")
-                async with session.post("https://tmpfiles.org/api/v1/upload", data=fd) as resp:
-                    body = await resp.json(content_type=None)
-                view_url = (body.get("data") or {}).get("url") if isinstance(body, dict) else None
-                if resp.status != 200 or not view_url:
-                    raise ValueError(f"tmpfiles upload failed ({resp.status}): {str(body)[:120]}")
+        failures = []
+        for host in REF_HOST_ORDER:
+            upload = getattr(self, f"_upload_{host}")
+            for attempt in range(max_attempts):
+                try:
+                    url = await upload(compressed, session)
+                    _log(f"ref #{idx}: hosted on {host} at {url}")
+                    return url
+                except Exception as e:
+                    if host_unreachable(e):
+                        _warn(f"ref #{idx}: {host} is unreachable from this machine ({e}); trying the next host")
+                        failures.append(f"{host}: {e}")
+                        break
+                    if attempt == max_attempts - 1:
+                        _warn(f"ref #{idx}: {host} failed after {max_attempts} attempts ({e}); trying the next host")
+                        failures.append(f"{host}: {e}")
+                        break
+                    backoff = 2 + attempt * 3  # 2s, 5s
+                    _warn(f"ref #{idx}: {host} attempt {attempt + 1} failed ({e}); retrying in {backoff}s")
+                    await asyncio.sleep(backoff)
 
-                # Pull the signed raw-download link out of the viewer page.
-                async with session.get(view_url) as page:
-                    html = await page.text()
-                m = re.search(r"https?://tmpfiles\.org/dl/[^\"'<> ]+", html)
-                if not m:
-                    raise ValueError(f"tmpfiles: no /dl/ link found on {view_url}")
-                dl_url = m.group(0)
-                _log(f"ref #{idx}: hosted at {dl_url}")
-                return dl_url
-            except Exception as e:
-                if attempt == max_attempts - 1:
-                    _err(f"ref #{idx}: upload failed after {max_attempts} attempts: {e}")
-                    raise
-                backoff = 2 + attempt * 3  # 2s, 5s
-                _warn(f"ref #{idx}: upload attempt {attempt + 1} failed ({e}); retrying in {backoff}s")
-                await asyncio.sleep(backoff)
+        joined = "; ".join(failures)
+        _err(f"ref #{idx}: every reference host failed ({joined})")
+        raise ValueError(
+            f"Could not host reference image #{idx} on any of {', '.join(REF_HOST_ORDER)} ({joined}). "
+            "PiAPI fetches reference images by URL, so at least one of these hosts has to be "
+            "reachable from the machine running ComfyUI. A refused connection almost always means "
+            "your network, ISP or region is blocking them rather than the host being down: check "
+            "whether https://tmpfiles.org opens in a browser on that machine, then try a VPN or a "
+            "different DNS resolver."
+        )
 
     async def create_task(self, body: dict, api_key: str, session: aiohttp.ClientSession) -> str:
         """POST the task to PiAPI, return the task_id."""
@@ -319,7 +380,7 @@ class NxdifyNode:
 
             async with aiohttp.ClientSession() as session:
                 # Host references at public URLs for PiAPI to fetch
-                _log(f"hosting {len(refs)} reference(s) on tmpfiles")
+                _log(f"hosting {len(refs)} reference(s) on {REF_HOST_ORDER[0]} (fallback: {', '.join(REF_HOST_ORDER[1:])})")
                 image_urls = await asyncio.gather(
                     *(self.upload_ref_with_retry(b, session, idx=i + 1) for i, b in enumerate(refs))
                 )

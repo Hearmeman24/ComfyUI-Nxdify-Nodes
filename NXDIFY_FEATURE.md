@@ -22,10 +22,15 @@ references; the first is free, each additional costs $0.003.
 ## Generation flow
 
 1. Each reference tensor is converted to JPEG bytes and compressed to ≤5MB.
-2. References are hosted at public URLs on **tmpfiles.org** (PiAPI fetches references by
-   URL). No key needed; the upload returns a viewer URL, so we rewrite `tmpfiles.org/` →
-   `tmpfiles.org/dl/` for the raw bytes ByteDance requires (else "FormatUnsupported").
-   tmpfiles is flaky, so uploads retry. Swap `upload_ref_with_retry` to R2/S3 if durability matters.
+2. References are hosted at public URLs (PiAPI fetches references by URL), walking
+   `REF_HOST_ORDER` until one takes the file. **tmpfiles.org** first, no key needed — its
+   upload returns a viewer URL, so we scrape the signed `tmpfiles.org/dl/` link out of the
+   page for the raw bytes ByteDance requires (else "FormatUnsupported"), and retry on a
+   flaky answer. **catbox.moe** second, for machines that can't reach tmpfiles at all: it
+   answers with the raw file URL directly, but it drops requests whose User-Agent says
+   Python and it keeps what you upload, which is why it's the fallback and not the default.
+   A refused connection skips the backoff and moves straight to the next host. Swap
+   `upload_ref_with_retry` to R2/S3 if durability matters.
 3. A task is submitted to the PiAPI unified task API and polled until completion.
 4. The first output image is downloaded and returned as a ComfyUI tensor.
 
