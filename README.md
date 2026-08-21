@@ -36,7 +36,7 @@ The small **?** on the node opens a note with the PiAPI sign-up link.
 
 ## How references are hosted
 
-PiAPI fetches references by URL, so each input is briefly uploaded to a public host (tmpfiles.org) and the raw-file link is passed to the API. Swap the `upload_ref_with_retry` method for your own R2/S3 bucket if you'd rather not use a third-party host.
+PiAPI fetches references by URL, so each input is briefly uploaded to a public host and the raw-file link is passed to the API. tmpfiles.org is tried first (its files expire on their own); if the machine running ComfyUI can't reach it, the node falls back to catbox.moe, which keeps what you upload. Both being refused almost always means your network, ISP or region blocks them rather than the hosts being down. Swap the `upload_ref_with_retry` method for your own R2/S3 bucket if you'd rather not use a third-party host.
 
 ## License
 
